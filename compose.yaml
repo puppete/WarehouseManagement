@@ -1,0 +1,86 @@
+name: cangxu-wms
+
+x-app: &app
+  restart: unless-stopped
+  init: true
+  profiles: [slots]
+  environment:
+    DATABASE_URL: postgresql://cangxu:${DB_APP_PASSWORD}@db:5432/cangxu
+    APP_ORIGIN: ${APP_ORIGIN:?请先运行 ./wms configure}
+    ALLOW_LOCAL_HTTP: ${ALLOW_LOCAL_HTTP:-false}
+    DATABASE_POOL_SIZE: '20'
+    TZ: Asia/Shanghai
+  depends_on:
+    db: { condition: service_healthy }
+  healthcheck:
+    test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/api/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+    interval: 5s
+    timeout: 5s
+    start_period: 30s
+    retries: 12
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  stop_grace_period: 65s
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: '3' }
+
+services:
+  db:
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: cangxu
+      POSTGRES_PASSWORD: ${DB_ADMIN_PASSWORD:?请先运行 ./wms configure}
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?请先运行 ./wms configure}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - warehouse_data:/var/lib/postgresql/data
+      - ./deploy/init-db.sh:/docker-entrypoint-initdb.d/10-cangxu.sh:ro
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U postgres -d cangxu']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    stop_grace_period: 60s
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: '3' }
+
+  app_blue:
+    <<: *app
+    image: ${WMS_BLUE_IMAGE:-cangxu-wms:unconfigured}
+
+  app_green:
+    <<: *app
+    image: ${WMS_GREEN_IMAGE:-cangxu-wms:unconfigured}
+
+  # The stable entry point is never recreated by a normal ./wms release.
+  gateway:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    init: true
+    command: [caddy, run, --config, /etc/caddy/Caddyfile, --adapter, caddyfile]
+    ports:
+      - '127.0.0.1:${APP_PORT:-3000}:8080'
+    volumes:
+      # Mount directories, not a single file: atomic renames remain visible.
+      - ./deploy/runtime/gateway:/etc/caddy:ro
+      - ./deploy/runtime/assets:/srv/releases:ro
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:8080/api/health']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    stop_grace_period: 65s
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: '3' }
+
+volumes:
+  warehouse_data:
+    # Keep the original v0.2 PostgreSQL volume identity.
+    name: cangxu-wms_warehouse_data

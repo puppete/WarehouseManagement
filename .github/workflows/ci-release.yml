@@ -1,0 +1,251 @@
+name: Test, build and release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# Pull requests have no publishing permission and never receive deployment secrets.
+permissions:
+  contents: read
+
+# A new push must not interrupt a running release or its rollback/cleanup.
+concurrency:
+  group: wms-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+env:
+  NEXT_TELEMETRY_DISABLED: "1"
+
+jobs:
+  test:
+    name: Test and production HTTP acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: wms_test
+          POSTGRES_PASSWORD: disposable-ci-password
+          POSTGRES_DB: wms_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U wms_test -d wms_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      TEST_DATABASE_URL: postgresql://wms_test:disposable-ci-password@127.0.0.1:5432/wms_ci
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Use Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Verify CLI test runtime and deployment script syntax
+        run: |
+          set -euo pipefail
+          python3 -c 'import pty, select, subprocess, termios'
+          python3 -B scripts/test-ci-image.py
+          bash -n scripts/ci-deploy.sh
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Test authentication, CLI, inventory and concurrency against PostgreSQL
+        run: npm test
+      - name: Build the production application
+        env:
+          RELEASE_ID: ${{ github.sha }}
+        run: npm run build
+      - name: Verify the compiled production server over HTTP
+        env:
+          DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
+          RELEASE_ID: ${{ github.sha }}
+        run: npm run test:http
+
+  publish:
+    name: Publish the tested image to GHCR
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.immutable.outputs.image }}
+    steps:
+      - name: Check out the same commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Prepare the commit-specific image name
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          repository="${GITHUB_REPOSITORY,,}"
+          [[ "$repository" =~ ^[a-z0-9]+([._-]+[a-z0-9]+)*/[a-z0-9]+([._-]+[a-z0-9]+)*$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          printf 'repository=ghcr.io/%s\n' "$repository" >> "$GITHUB_OUTPUT"
+          printf 'tag=ghcr.io/%s:sha-%s\n' "$repository" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Authenticate only this job to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve any previously published image for this commit
+        id: existing
+        env:
+          IMAGE_REPOSITORY: ${{ steps.image.outputs.repository }}
+          RELEASE_ID: ${{ github.sha }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B scripts/ci-resolve-image.py
+      - name: Verify the previously published image before reusing it
+        if: steps.existing.outputs.exists == 'true'
+        env:
+          IMAGE_REPOSITORY: ${{ steps.image.outputs.repository }}
+          IMAGE_DIGEST: ${{ steps.existing.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          image="$IMAGE_REPOSITORY@$IMAGE_DIGEST"
+          docker pull --platform linux/amd64 "$image"
+          revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")"
+          [[ "$revision" == "$GITHUB_SHA" ]] || { printf '::error::Existing image revision does not match this commit; refusing to replace it.\n'; exit 1; }
+          docker run --rm --network none --entrypoint node "$image" scripts/check-release.mjs --metadata "$GITHUB_SHA"
+      - name: Build and publish
+        id: build
+        if: steps.existing.outputs.exists == 'false'
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          pull: true
+          push: true
+          build-args: |
+            RELEASE_ID=${{ github.sha }}
+          tags: ${{ steps.image.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Record the immutable image digest
+        id: immutable
+        env:
+          IMAGE_REPOSITORY: ${{ steps.image.outputs.repository }}
+          EXISTING_DIGEST: ${{ steps.existing.outputs.digest }}
+          BUILT_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          digest="${EXISTING_DIGEST:-$BUILT_DIGEST}"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          image="$IMAGE_REPOSITORY@$digest"
+          printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
+          {
+            printf '## 已通过测试并发布镜像\n\n'
+            printf -- '- 提交：`%s`\n' "$GITHUB_SHA"
+            printf -- '- 部署镜像：`%s`\n' "$image"
+            if [[ -n "$EXISTING_DIGEST" ]]; then printf -- '- 本次复用已验证的原镜像；没有重建或覆盖同一提交。\n'; fi
+            printf '\n生产部署使用摘要，不依赖可变标签。\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Verify candidate and switch production traffic
+    needs: publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.WMS_AUTO_DEPLOY == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      contents: read
+    concurrency:
+      group: wms-production
+      cancel-in-progress: false
+    steps:
+      - name: Check out the deployment helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check that this commit is still the main branch head
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          request = urllib.request.Request(
+              f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/git/ref/heads/main",
+              headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+              },
+          )
+          with urllib.request.urlopen(request, timeout=20) as response:
+              current_sha = json.load(response)["object"]["sha"]
+          current = current_sha == os.environ["GITHUB_SHA"]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"current={str(current).lower()}\n")
+          if not current:
+              print("::notice::Deployment skipped: main has advanced; the previously published image is retained.")
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                  summary.write("## 已跳过服务器部署\n\nmain 已有新的提交，本次镜像仍然保留。本任务没有连接服务器；旧任务重跑不会把生产环境降回旧版本。\n")
+          PY
+      - name: Deploy by immutable digest with pinned SSH host identity
+        if: steps.head.outputs.current == 'true'
+        env:
+          WMS_HOST: ${{ vars.WMS_HOST }}
+          WMS_SSH_USER: ${{ vars.WMS_SSH_USER }}
+          WMS_SSH_PORT: ${{ vars.WMS_SSH_PORT }}
+          WMS_DEPLOY_DIR: ${{ vars.WMS_DEPLOY_DIR }}
+          WMS_SSH_KEY: ${{ secrets.WMS_SSH_KEY }}
+          WMS_KNOWN_HOSTS: ${{ secrets.WMS_KNOWN_HOSTS }}
+          WMS_IMAGE: ${{ needs.publish.outputs.image }}
+          RELEASE_ID: ${{ github.sha }}
+        run: bash scripts/ci-deploy.sh
+      - name: Record verified deployment
+        if: steps.head.outputs.current == 'true'
+        env:
+          RELEASE_IMAGE: ${{ needs.publish.outputs.image }}
+        run: |
+          set -euo pipefail
+          {
+            printf '## 生产发布已完成\n\n'
+            printf -- '- 提交：`%s`\n' "$GITHUB_SHA"
+            printf -- '- 镜像：`%s`\n' "$RELEASE_IMAGE"
+            printf '\n服务器发布程序已成功退出，候选版本验证及流量切换已完成。\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deployment-disabled:
+    name: Report that automatic server deployment is disabled
+    needs: publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.WMS_AUTO_DEPLOY != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Show the deliberate skipped deployment status
+        run: |
+          set -euo pipefail
+          printf '::notice::Image published; production deployment deliberately skipped because WMS_AUTO_DEPLOY is not true. No server was contacted.\n'
+          {
+            printf '## 服务器自动部署尚未启用\n\n'
+            printf '测试和镜像发布已完成。仓库变量 `WMS_AUTO_DEPLOY` 尚未设为 `true`，本次服务器部署按配置跳过，没有连接任何服务器。\n\n'
+            printf '首次服务器配置完成后启用开关，再重跑最新 main 提交的工作流即可。配置说明：`docs/github-auto-release.md`。\n'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+WMS_CALLER_ROOT=$(pwd)
+WMS_SCRIPT_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$WMS_SCRIPT_ROOT"
+WMS_COMMAND=${1:-help}
+if [[ "$#" -gt 0 ]]; then shift; fi
+case "$WMS_COMMAND" in
+  configure)
+    command -v docker >/dev/null 2>&1 || { printf '%s\n' '请先安装 Docker Engine 与 Docker Compose V2，见 README。' >&2; exit 1; }
+    command -v flock >/dev/null 2>&1 || { printf '%s\n' '需要 Linux util-linux 提供的 flock。' >&2; exit 1; }
+    umask 077
+    mkdir -p "$WMS_SCRIPT_ROOT/deploy/runtime"
+    exec 9>"$WMS_SCRIPT_ROOT/deploy/runtime/deploy.lock"
+    flock -n 9 || { printf '%s\n' '另一个部署操作正在运行，请稍后配置。' >&2; exit 75; }
+    if [[ -t 0 && -t 1 ]]; then
+      exec docker run --rm -it --user "$(id -u):$(id -g)" -v "$WMS_SCRIPT_ROOT:/work" -w /work node:24-bookworm-slim node scripts/configure.mjs "$@"
+    fi
+    exec docker run --rm --user "$(id -u):$(id -g)" -v "$WMS_SCRIPT_ROOT:/work" -w /work node:24-bookworm-slim node scripts/configure.mjs "$@"
+    ;;
+  up|release|backup|upgrade) exec bash "$WMS_SCRIPT_ROOT/deploy/$WMS_COMMAND.sh" "$@" ;;
+  restore)
+    if [[ "$#" == 1 ]]; then
+      case "$1" in /*) ;; *) set -- "$WMS_CALLER_ROOT/$1" ;; esac
+    fi
+    exec bash "$WMS_SCRIPT_ROOT/deploy/restore.sh" "$@"
+    ;;
+  help|--help|-h)
+    printf '%s\n' '用法：./wms configure | up | status | logs | admin | backup | restore <备份文件> | stop | upgrade'
+    printf '%s\n' '自动发布：./wms release ghcr.io/组织/镜像@sha256:摘要 40位提交编号'
+    printf '%s\n' 'configure --https 仓库域名 可改用 HTTPS；--proxy 仓库域名 使用已有 HTTPS 代理。'
+    printf '%s\n' '追加 --port 3100 可修改本机监听端口。up 恢复已部署版本；upgrade 构建并安全发布本地源码。'
+    exit 0
+    ;;
+esac
+. "$WMS_SCRIPT_ROOT/deploy/common.sh"
+case "$WMS_COMMAND" in
+  status)
+    if [[ -f "$WMS_RUNTIME/current.env" ]]; then wms_read_state; printf '当前版本：%s；活动实例：%s\n' "$WMS_RELEASE_ID" "$WMS_ACTIVE_SLOT"; fi
+    if [[ -d "$WMS_RUNTIME/transaction" ]]; then printf '%s\n' '存在未完成的发布记录；up/release 将先恢复。'; fi
+    compose --profile slots ps --all
+    ;;
+  logs) wms_read_state; compose logs --tail=100 "app_$WMS_ACTIVE_SLOT" gateway "$@" ;;
+  admin) [[ "$#" == 0 ]] || wms_die '用法：./wms admin'; wms_read_state; compose exec "app_$WMS_ACTIVE_SLOT" node scripts/create-admin.mjs ;;
+  stop) [[ "$#" == 0 ]] || wms_die '用法：./wms stop'; wms_lock; compose --profile slots stop ;;
+  *) wms_die "未知命令：$WMS_COMMAND" ;;
+esac

@@ -13,3 +13,5 @@ release.json
 MANIFEST.sha256
 .deploy-state.env
 deploy/runtime/
+__pycache__/
+*.py[cod]

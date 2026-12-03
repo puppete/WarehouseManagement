@@ -1,0 +1,10 @@
+.form { display: grid; gap: 18px; text-align: left; margin-top: 26px; }
+.intro { margin-top: 10px; }
+.footer { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-top: 22px; font-size: 14px; color: var(--muted); }
+.submit { width: 100%; min-height: 46px; }
+.message { margin-top: 20px; text-align: left; }
+.note { font-size: 13px; line-height: 1.7; color: var(--muted); text-align: left; }
+.account { padding: 10px 12px; background: #eef5f5; border-radius: 8px; font-size: 14px; text-align: left; }
+.passwordRow { display: flex; align-items: center; gap: 8px; }
+.passwordRow input { min-width: 0; }
+.passwordRow button { min-width: 64px; }
