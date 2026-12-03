@@ -1,0 +1,15 @@
+node_modules/
+.next/
+.env
+.env.*
+!.env.example
+backups/
+*.log
+*.tsbuildinfo
+.test-*
+coverage/
+dist/
+release.json
+MANIFEST.sha256
+.deploy-state.env
+deploy/runtime/
